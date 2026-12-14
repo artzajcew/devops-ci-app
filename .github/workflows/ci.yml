@@ -126,3 +126,41 @@ jobs:
           set -euo pipefail
           docker push "${IMAGE_NAME}:${GITHUB_SHA}"
           docker push "${IMAGE_NAME}:latest"
+
+  deploy:
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, devops-vm]
+    permissions:
+      contents: read
+    concurrency:
+      group: deploy-devops-vm
+      cancel-in-progress: false
+    env:
+      VM_HOST: 192.168.56.101
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Deploy with Ansible
+        working-directory: ansible
+        run: ansible-playbook site.yml -e "app_tag=$GITHUB_SHA"
+
+      - name: Check through Nginx
+        run: |
+          set -euo pipefail
+          curl --noproxy '*' --fail --silent --show-error --max-time 15 "http://$VM_HOST/health"
+          curl --noproxy '*' --fail --silent --show-error --max-time 15 "http://$VM_HOST/"
+
+      - name: Verify deployed image
+        run: |
+          set -euo pipefail
+          actual=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+            -i "$HOME/.ssh/devops_vm" "devops@$VM_HOST" \
+            "docker inspect -f '{{.Config.Image}}' devops-ci-app")
+          echo "Commit: $(git rev-parse HEAD)"
+          echo "Container: $actual"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$actual" = "${IMAGE_NAME,,}:$GITHUB_SHA"
